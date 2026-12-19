@@ -21,11 +21,9 @@ let socketServer: PGLiteSocketServer | undefined;
 let prisma: PrismaClient;
 let fixtureNumber = 0;
 
-async function seedStoreAndStock(quantity: number) {
+async function seedStoreAndStockItems(quantities: readonly number[]) {
   fixtureNumber += 1;
   const storeId = `integration-store-${fixtureNumber}`;
-  const productId = `integration-product-${fixtureNumber}`;
-  const stockItemId = `integration-stock-${fixtureNumber}`;
   const actorId = `integration-actor-${fixtureNumber}`;
   const now = new Date();
 
@@ -39,32 +37,39 @@ async function seedStoreAndStock(quantity: number) {
       email: `integration-${fixtureNumber}@example.test`,
     },
   });
-  await prisma.product.create({
-    data: {
-      id: productId,
-      title: "Test product",
-      slug: `integration-product-${fixtureNumber}`,
-      updatedAt: now,
-    },
-  });
-  await prisma.stockItem.create({
-    data: {
-      id: stockItemId,
-      productId,
-      sku: `INT-${fixtureNumber}`,
-      price: "125.00",
-      currentCost: "50.00",
-    },
-  });
-  await prisma.inventoryBalance.create({
-    data: {
-      id: `integration-balance-${fixtureNumber}`,
-      stockItemId,
-      storeId,
-      bucket: "AVAILABLE",
-      quantity,
-    },
-  });
+
+  const stockItemIds: string[] = [];
+  for (const [index, quantity] of quantities.entries()) {
+    const productId = `integration-product-${fixtureNumber}-${index + 1}`;
+    const stockItemId = `integration-stock-${fixtureNumber}-${index + 1}`;
+    stockItemIds.push(stockItemId);
+    await prisma.product.create({
+      data: {
+        id: productId,
+        title: `Test product ${index + 1}`,
+        slug: `integration-product-${fixtureNumber}-${index + 1}`,
+        updatedAt: now,
+      },
+    });
+    await prisma.stockItem.create({
+      data: {
+        id: stockItemId,
+        productId,
+        sku: `INT-${fixtureNumber}-${index + 1}`,
+        price: "125.00",
+        currentCost: "50.00",
+      },
+    });
+    await prisma.inventoryBalance.create({
+      data: {
+        id: `integration-balance-${fixtureNumber}-${index + 1}`,
+        stockItemId,
+        storeId,
+        bucket: "AVAILABLE",
+        quantity,
+      },
+    });
+  }
 
   const actor: RequestActor = {
     userId: actorId,
@@ -77,7 +82,12 @@ async function seedStoreAndStock(quantity: number) {
     activeStoreIds: new Set([storeId]),
   };
 
-  return { actor, storeId, stockItemId };
+  return { actor, storeId, stockItemIds };
+}
+
+async function seedStoreAndStock(quantity: number) {
+  const seeded = await seedStoreAndStockItems([quantity]);
+  return { ...seeded, stockItemId: seeded.stockItemIds[0]! };
 }
 
 function deliveryOrder(
@@ -191,6 +201,84 @@ describe("PostgreSQL migration and order creation", () => {
       idempotencyKey: `order-line:${created.lines[0]!.id}:create`,
     });
     expect(payment.amount.toFixed(2)).toBe("25.00");
+  });
+
+  it("makes every online line Pre-order and reserves nothing when any SKU is short", async () => {
+    const { actor, storeId, stockItemIds } = await seedStoreAndStockItems([5, 1]);
+    const input: CreateOrderInput = {
+      storeId,
+      idempotencyKey: "mixed-basket-001",
+      customerName: "Mixed basket customer",
+      address: "123 Test Road",
+      district: "Bogura",
+      channel: "FACEBOOK",
+      lines: stockItemIds.map((stockItemId) => ({
+        stockItemId,
+        quantity: 2,
+        lineDiscount: "0",
+      })),
+      orderDiscount: { kind: "FIXED", amount: "0" },
+      deliveryCharge: "0",
+      advanceAmount: "0",
+      collectionMethod: "CASH",
+    };
+
+    const created = await createOrderCommand(actor, input);
+    const balances = await prisma.inventoryBalance.findMany({
+      where: { storeId, stockItemId: { in: stockItemIds } },
+      orderBy: [{ stockItemId: "asc" }, { bucket: "asc" }],
+      select: { stockItemId: true, bucket: true, quantity: true },
+    });
+
+    expect(created.status).toBe("PRE_ORDER");
+    expect(created.lines.map((line) => line.status)).toEqual(["PRE_ORDER", "PRE_ORDER"]);
+    expect(balances).toEqual([
+      { stockItemId: stockItemIds[0], bucket: "AVAILABLE", quantity: 5 },
+      { stockItemId: stockItemIds[1], bucket: "AVAILABLE", quantity: 1 },
+    ]);
+    expect(
+      await prisma.inventoryMovement.count({ where: { operationId: `order:${created.id}` } }),
+    ).toBe(0);
+  });
+
+  it("reserves every requested line when all SKUs are fully available", async () => {
+    const { actor, storeId, stockItemIds } = await seedStoreAndStockItems([5, 4]);
+    const input: CreateOrderInput = {
+      storeId,
+      idempotencyKey: "full-basket-001",
+      customerName: "Available basket customer",
+      address: "123 Test Road",
+      district: "Bogura",
+      channel: "FACEBOOK",
+      lines: stockItemIds.map((stockItemId, index) => ({
+        stockItemId,
+        quantity: index === 0 ? 2 : 3,
+        lineDiscount: "0",
+      })),
+      orderDiscount: { kind: "FIXED", amount: "0" },
+      deliveryCharge: "0",
+      advanceAmount: "0",
+      collectionMethod: "CASH",
+    };
+
+    const created = await createOrderCommand(actor, input);
+    const balances = await prisma.inventoryBalance.findMany({
+      where: { storeId, stockItemId: { in: stockItemIds } },
+      orderBy: [{ stockItemId: "asc" }, { bucket: "asc" }],
+      select: { stockItemId: true, bucket: true, quantity: true },
+    });
+
+    expect(created.status).toBe("PENDING");
+    expect(created.lines.map((line) => line.status)).toEqual(["PENDING", "PENDING"]);
+    expect(balances).toEqual([
+      { stockItemId: stockItemIds[0], bucket: "AVAILABLE", quantity: 3 },
+      { stockItemId: stockItemIds[0], bucket: "BOOKED", quantity: 2 },
+      { stockItemId: stockItemIds[1], bucket: "AVAILABLE", quantity: 1 },
+      { stockItemId: stockItemIds[1], bucket: "BOOKED", quantity: 3 },
+    ]);
+    expect(
+      await prisma.inventoryMovement.count({ where: { operationId: `order:${created.id}` } }),
+    ).toBe(2);
   });
 
   it("rejects reuse of an order idempotency key with a different request", async () => {

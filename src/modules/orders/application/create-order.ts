@@ -6,6 +6,7 @@ import type { PermissionKey } from "@/modules/identity-access/domain/policies/pe
 import type { RequestActor } from "@/modules/identity-access/infrastructure/request-actor";
 import { calculateOrderPricing } from "@/modules/orders/domain/policies/order-pricing.policy";
 import { deriveOrderStatus } from "@/modules/orders/domain/policies/order-status-derivation.policy";
+import { balanceKey } from "@/modules/inventory/domain/policies/inventory-movement.policy";
 import {
   postInventoryMovementsInTransaction,
   type InventoryLedgerEntry,
@@ -255,40 +256,55 @@ export async function createOrderCommand(actor: RequestActor, rawInput: unknown)
         amountAlreadyPaid: advanceAmount,
       });
 
-      const linePlans: Array<{
-        requestedLine: CreateOrderInput["lines"][number];
-        item: (typeof stockItems)[number];
-        pricedLine: (typeof pricing.lines)[number];
-        status: OrderLineStatus;
-      }> = [];
-      for (const [index, requestedLine] of input.lines.entries()) {
-        const item = stockItemById.get(requestedLine.stockItemId)!;
-        const pricedLine = pricing.lines[index]!;
-        const availableRow = await transaction.inventoryBalance.findUnique({
-          where: {
-            stockItemId_storeId_bucket: {
-              stockItemId: item.id,
-              storeId: store.id,
-              bucket: "AVAILABLE",
-            },
-          },
-          select: { quantity: true },
-        });
-        const available = availableRow?.quantity ?? 0;
-        if (isCounterSale && available < requestedLine.quantity) {
-          throw new ApplicationError(
-            "PRECONDITION_FAILED",
-            `Insufficient Available stock for ${item.sku} to complete a counter sale.`,
-          );
-        }
-
-        const status = isCounterSale
-          ? OrderLineStatus.DELIVERED
-          : available >= requestedLine.quantity
-            ? OrderLineStatus.PENDING
-            : OrderLineStatus.PRE_ORDER;
-        linePlans.push({ requestedLine, item, pricedLine, status });
+      // Lock every requested Available balance before evaluating the basket. The
+      // movement writer uses these exact advisory keys, including for missing
+      // balance rows, so the reservation decision and its later ledger writes
+      // observe one serialized stock state.
+      const availabilityLockKeys = input.lines
+        .map((line) => `balance:${balanceKey(line.stockItemId, store.id, "AVAILABLE")}`)
+        .sort();
+      for (const lockKey of availabilityLockKeys) {
+        await transaction.$executeRaw(
+          Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`,
+        );
       }
+
+      const availableRows = await transaction.inventoryBalance.findMany({
+        where: {
+          storeId: store.id,
+          bucket: "AVAILABLE",
+          stockItemId: { in: input.lines.map((line) => line.stockItemId) },
+        },
+        select: { stockItemId: true, quantity: true },
+      });
+      const availableByStockItemId = new Map(
+        availableRows.map((row) => [row.stockItemId, row.quantity]),
+      );
+      const allLinesAvailable = input.lines.every(
+        (line) => (availableByStockItemId.get(line.stockItemId) ?? 0) >= line.quantity,
+      );
+      if (isCounterSale && !allLinesAvailable) {
+        const shortLine = input.lines.find(
+          (line) => (availableByStockItemId.get(line.stockItemId) ?? 0) < line.quantity,
+        )!;
+        const shortItem = stockItemById.get(shortLine.stockItemId)!;
+        throw new ApplicationError(
+          "PRECONDITION_FAILED",
+          `Insufficient Available stock for ${shortItem.sku} to complete a counter sale.`,
+        );
+      }
+
+      const defaultLineStatus = isCounterSale
+        ? OrderLineStatus.DELIVERED
+        : allLinesAvailable
+          ? OrderLineStatus.PENDING
+          : OrderLineStatus.PRE_ORDER;
+      const linePlans = input.lines.map((requestedLine, index) => ({
+        requestedLine,
+        item: stockItemById.get(requestedLine.stockItemId)!,
+        pricedLine: pricing.lines[index]!,
+        status: defaultLineStatus,
+      }));
 
       const internalStatus = isCounterSale
         ? "DELIVERED"
