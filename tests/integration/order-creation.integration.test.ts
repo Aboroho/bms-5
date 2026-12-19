@@ -1,0 +1,253 @@
+// @vitest-environment node
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PGlite } from "@electric-sql/pglite";
+import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import type { PrismaClient } from "@prisma/client";
+import {
+  createOrderCommand,
+  type CreateOrderInput,
+} from "@/modules/orders/application/create-order";
+import type { RequestActor } from "@/modules/identity-access/infrastructure/request-actor";
+import { closeDatabaseConnections, getPrisma } from "@/shared/infrastructure/database";
+
+const migrationPath = resolve(
+  process.cwd(),
+  "prisma/migrations/20261219195000_initial_schema/migration.sql",
+);
+let database: PGlite | undefined;
+let socketServer: PGLiteSocketServer | undefined;
+let prisma: PrismaClient;
+let fixtureNumber = 0;
+
+async function seedStoreAndStock(quantity: number) {
+  fixtureNumber += 1;
+  const storeId = `integration-store-${fixtureNumber}`;
+  const productId = `integration-product-${fixtureNumber}`;
+  const stockItemId = `integration-stock-${fixtureNumber}`;
+  const actorId = `integration-actor-${fixtureNumber}`;
+  const now = new Date();
+
+  await prisma.store.create({
+    data: { id: storeId, code: `T${fixtureNumber}`, name: "Integration Store" },
+  });
+  await prisma.user.create({
+    data: {
+      id: actorId,
+      name: "Integration Tester",
+      email: `integration-${fixtureNumber}@example.test`,
+    },
+  });
+  await prisma.product.create({
+    data: {
+      id: productId,
+      title: "Test product",
+      slug: `integration-product-${fixtureNumber}`,
+      updatedAt: now,
+    },
+  });
+  await prisma.stockItem.create({
+    data: {
+      id: stockItemId,
+      productId,
+      sku: `INT-${fixtureNumber}`,
+      price: "125.00",
+      currentCost: "50.00",
+    },
+  });
+  await prisma.inventoryBalance.create({
+    data: {
+      id: `integration-balance-${fixtureNumber}`,
+      stockItemId,
+      storeId,
+      bucket: "AVAILABLE",
+      quantity,
+    },
+  });
+
+  const actor: RequestActor = {
+    userId: actorId,
+    name: "Integration Tester",
+    email: `integration-${fixtureNumber}@example.test`,
+    primaryStoreId: storeId,
+    isAdministrator: true,
+    permissions: new Set(),
+    accessibleStoreIds: new Set([storeId]),
+    activeStoreIds: new Set([storeId]),
+  };
+
+  return { actor, storeId, stockItemId };
+}
+
+function deliveryOrder(
+  storeId: string,
+  stockItemId: string,
+  idempotencyKey: string,
+): CreateOrderInput {
+  return {
+    storeId,
+    idempotencyKey,
+    customerName: "Integration Customer",
+    address: "123 Test Road",
+    district: "Bogura",
+    channel: "FACEBOOK",
+    lines: [{ stockItemId, quantity: 2, lineDiscount: "10.00" }],
+    orderDiscount: { kind: "FIXED", amount: "5.00" },
+    deliveryCharge: "60.00",
+    advanceAmount: "25.00",
+    collectionMethod: "BKASH",
+    collectionReference: "test-reference",
+  };
+}
+
+beforeAll(async () => {
+  database = new PGlite();
+  const migration = await readFile(migrationPath, "utf8");
+  await database.exec(migration);
+
+  socketServer = new PGLiteSocketServer({
+    db: database,
+    host: "127.0.0.1",
+    port: 0,
+    maxConnections: 8,
+  });
+  await socketServer.start();
+  process.env.DATABASE_URL = `postgresql://postgres:postgres@${socketServer.getServerConn()}/postgres?schema=public`;
+  process.env.DATABASE_POOL_MAX = "4";
+
+  prisma = getPrisma();
+  await prisma.$connect();
+}, 30_000);
+
+afterAll(async () => {
+  await closeDatabaseConnections();
+  await socketServer?.stop();
+  await database?.close();
+});
+
+describe("PostgreSQL migration and order creation", () => {
+  it("applies the initial migration and installs database-level invariants", async () => {
+    const tableRows = await database!.query<{ tablename: string }>(
+      "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+    );
+    const checkRows = await database!.query<{ conname: string }>(
+      "SELECT conname FROM pg_constraint WHERE contype = 'c'",
+    );
+    const constraintNames = new Set(checkRows.rows.map((row) => row.conname));
+
+    expect(tableRows.rows).toHaveLength(86);
+    expect(checkRows.rows).toHaveLength(34);
+    expect(constraintNames).toContain("InventoryBalance_quantity_nonnegative_check");
+    expect(constraintNames).toContain("InventoryMovement_bucket_pair_check");
+    expect(constraintNames).toContain("Order_total_consistency_check");
+  });
+
+  it("creates an order transactionally and replays an identical idempotent request", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(8);
+    const input = deliveryOrder(storeId, stockItemId, "create-order-001");
+
+    const [created, replay] = await Promise.all([
+      createOrderCommand(actor, input),
+      createOrderCommand(actor, input),
+    ]);
+
+    expect(replay).toEqual(created);
+    expect(created.code).toBe("T1-000001");
+    expect(created.status).toBe("PENDING");
+    expect(created.customerCollectable).toBe("295.00");
+    expect(created.advanceAmount).toBe("25.00");
+    expect(created.lines).toHaveLength(1);
+    expect(created.lines[0]).toMatchObject({ quantity: 2, status: "PENDING", lineTotal: "240.00" });
+
+    const [orderCount, lineCount, movementCount, paymentCount, historyCount] = await Promise.all([
+      prisma.order.count({ where: { storeId, idempotencyKey: input.idempotencyKey } }),
+      prisma.orderLine.count({
+        where: { order: { storeId, idempotencyKey: input.idempotencyKey } },
+      }),
+      prisma.inventoryMovement.count({ where: { operationId: `order:${created.id}` } }),
+      prisma.orderAdvancePayment.count({ where: { orderId: created.id } }),
+      prisma.orderStatusHistory.count({ where: { orderId: created.id } }),
+    ]);
+    const [available, booked, movement, payment] = await Promise.all([
+      prisma.inventoryBalance.findUniqueOrThrow({
+        where: { stockItemId_storeId_bucket: { stockItemId, storeId, bucket: "AVAILABLE" } },
+      }),
+      prisma.inventoryBalance.findUniqueOrThrow({
+        where: { stockItemId_storeId_bucket: { stockItemId, storeId, bucket: "BOOKED" } },
+      }),
+      prisma.inventoryMovement.findFirstOrThrow({ where: { operationId: `order:${created.id}` } }),
+      prisma.orderAdvancePayment.findFirstOrThrow({ where: { orderId: created.id } }),
+    ]);
+
+    expect([orderCount, lineCount, movementCount, paymentCount, historyCount]).toEqual([
+      1, 1, 1, 1, 1,
+    ]);
+    expect(available.quantity).toBe(6);
+    expect(booked.quantity).toBe(2);
+    expect(movement).toMatchObject({
+      sourceBalanceAfter: 6,
+      destinationBalanceAfter: 2,
+      idempotencyKey: `order-line:${created.lines[0]!.id}:create`,
+    });
+    expect(payment.amount.toFixed(2)).toBe("25.00");
+  });
+
+  it("rejects reuse of an order idempotency key with a different request", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(8);
+    const input = deliveryOrder(storeId, stockItemId, "create-order-002");
+    await createOrderCommand(actor, input);
+
+    await expect(
+      createOrderCommand(actor, { ...input, customerName: "Different Customer" }),
+    ).rejects.toMatchObject({ code: "CONFLICT", status: 409 });
+    expect(await prisma.order.count({ where: { storeId } })).toBe(1);
+  });
+
+  it("records a counter sale as collected and refuses stock oversell", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(3);
+    const counterInput: CreateOrderInput = {
+      storeId,
+      idempotencyKey: "counter-sale-001",
+      customerName: "Walk-in Customer",
+      channel: "IN_STORE",
+      lines: [{ stockItemId, quantity: 2, lineDiscount: "0" }],
+      orderDiscount: { kind: "FIXED", amount: "0" },
+      deliveryCharge: "0",
+      advanceAmount: "0",
+      collectionMethod: "CASH",
+    };
+
+    const sold = await createOrderCommand(actor, counterInput);
+    const completed = await prisma.inventoryBalance.findUniqueOrThrow({
+      where: { stockItemId_storeId_bucket: { stockItemId, storeId, bucket: "COMPLETE" } },
+    });
+    const payment = await prisma.inStorePayment.findFirstOrThrow({ where: { orderId: sold.id } });
+
+    expect(sold.status).toBe("DELIVERED");
+    expect(sold.customerCollectable).toBe("250.00");
+    expect(completed.quantity).toBe(2);
+    expect(payment.amount.toFixed(2)).toBe("250.00");
+
+    await expect(
+      createOrderCommand(actor, {
+        ...counterInput,
+        idempotencyKey: "counter-sale-oversell",
+        lines: [{ stockItemId, quantity: 2, lineDiscount: "0" }],
+      }),
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", status: 422 });
+    expect(await prisma.order.count({ where: { storeId } })).toBe(1);
+  });
+
+  it("rejects negative inventory balances at the database boundary", async () => {
+    const { storeId, stockItemId } = await seedStoreAndStock(0);
+
+    await expect(
+      database!.query(
+        `INSERT INTO "InventoryBalance" ("id", "stockItemId", "storeId", "bucket", "quantity", "updatedAt")
+         VALUES ('negative-test', $1, $2, 'BOOKED', -1, NOW())`,
+        [stockItemId, storeId],
+      ),
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+});

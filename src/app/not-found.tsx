@@ -1,0 +1,2 @@
+import Link from "next/link";
+export default function NotFound() { return <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24, textAlign: "center" }}><div><div style={{ color: "#5d8f70", fontSize: 12, fontWeight: 700, letterSpacing: 2 }}>BOROHO BMS</div><h1 style={{ color: "#263b2e" }}>This page isn’t here</h1><p style={{ color: "#718178" }}>The page may have moved, or you may not have access to it.</p><Link href="/" style={{ display: "inline-block", marginTop: 14, color: "#287354" }}>Return to workspace →</Link></div></main>; }

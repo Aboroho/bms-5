@@ -1,0 +1,8 @@
+@page { margin: 12mm; size: A4; }
+@media print {
+  html, body { background: #fff !important; color: #111 !important; }
+  .print-root { width: 100%; margin: 0; padding: 0; }
+  .no-print { display: none !important; }
+  .print-root table { width: 100%; border-collapse: collapse; }
+  .print-root th, .print-root td { border-bottom: 1px solid #ccc; padding: 5px; text-align: left; }
+}

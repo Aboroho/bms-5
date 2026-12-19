@@ -1,0 +1,13 @@
+:root {
+  --canvas: #f4f7f5;
+  --ink: #24362b;
+  --muted: #85948b;
+  --green: #21765d;
+  --green-dark: #173a30;
+  --border: #e7eee9;
+  --surface: #ffffff;
+  --danger: #bd6754;
+  --warning: #aa8144;
+  --radius-card: 11px;
+  --shadow-soft: 0 2px 8px rgba(34, 59, 47, .025);
+}

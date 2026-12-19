@@ -1,0 +1,113 @@
+import { ApplicationError, toApiErrorResponse } from "@/shared/application/application-error";
+import { getPrisma } from "@/shared/infrastructure/database";
+import { assertAuthorized } from "@/modules/identity-access/domain/policies/authorization.policy";
+import { createOrderCommand } from "@/modules/orders/application/create-order";
+import { getActorStoreScope, getRequestActor } from "@/modules/identity-access/infrastructure/request-actor";
+
+export const runtime = "nodejs";
+
+export async function GET(request: Request) {
+  try {
+    const actor = await getRequestActor();
+    const url = new URL(request.url);
+    const requestedStoreId = url.searchParams.get("storeId");
+    const storeIds = requestedStoreId ? [requestedStoreId] : getActorStoreScope(actor);
+    if (storeIds.length === 0) return Response.json({ data: [], nextCursor: null });
+
+    try {
+      assertAuthorized(actor, ["orders.view"], storeIds);
+    } catch {
+      throw new ApplicationError("FORBIDDEN", "You do not have access to these orders or stores.");
+    }
+
+    const limitParam = url.searchParams.get("limit");
+    const limit = limitParam ? Number(limitParam) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new ApplicationError("VALIDATION_ERROR", "Page size must be an integer between 1 and 100.");
+    }
+    const cursor = url.searchParams.get("cursor");
+    const canViewPayments = actor.isAdministrator || actor.permissions.has("payments.view");
+    const orders = await getPrisma().order.findMany({
+      where: { storeId: { in: storeIds } },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      select: {
+        id: true,
+        code: true,
+        storeId: true,
+        channel: true,
+        status: true,
+        courierStatus: true,
+        settlementStatus: canViewPayments,
+        customerName: true,
+        customerPhone: true,
+        deliveryAddress: true,
+        subtotal: true,
+        lineDiscountTotal: true,
+        orderDiscount: true,
+        deliveryCharge: true,
+        customerCollectable: true,
+        advanceAmount: canViewPayments,
+        inStoreCollected: canViewPayments,
+        createdAt: true,
+        lines: {
+          orderBy: { id: "asc" },
+          select: {
+            id: true,
+            titleSnapshot: true,
+            skuSnapshot: true,
+            variantSnapshot: true,
+            quantity: true,
+            status: true,
+            unitPrice: true,
+            lineDiscount: true,
+            lineTotal: true,
+          },
+        },
+      },
+    });
+
+    const data = orders.map((order) => ({
+      ...order,
+      subtotal: order.subtotal.toFixed(2),
+      lineDiscountTotal: order.lineDiscountTotal.toFixed(2),
+      orderDiscount: order.orderDiscount.toFixed(2),
+      deliveryCharge: order.deliveryCharge.toFixed(2),
+      customerCollectable: order.customerCollectable.toFixed(2),
+      ...(canViewPayments
+        ? {
+            advanceAmount: order.advanceAmount.toFixed(2),
+            inStoreCollected: order.inStoreCollected.toFixed(2),
+          }
+        : {}),
+      createdAt: order.createdAt.toISOString(),
+      lines: order.lines.map((line) => ({
+        ...line,
+        unitPrice: line.unitPrice.toFixed(2),
+        lineDiscount: line.lineDiscount.toFixed(2),
+        lineTotal: line.lineTotal.toFixed(2),
+      })),
+    }));
+    const nextCursor = orders.length === limit ? orders.at(-1)?.id ?? null : null;
+    return Response.json({ data, nextCursor });
+  } catch (error) {
+    return toApiErrorResponse(error);
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    const actor = await getRequestActor();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      throw new ApplicationError("VALIDATION_ERROR", "The request body must contain valid JSON.");
+    }
+    const order = await createOrderCommand(actor, body);
+    return Response.json({ data: order }, { status: 201 });
+  } catch (error) {
+    return toApiErrorResponse(error);
+  }
+}
