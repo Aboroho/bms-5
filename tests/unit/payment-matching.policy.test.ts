@@ -37,6 +37,15 @@ describe("courier payout matching", () => {
     expect(result.unmatched).toEqual([payoutRow({ provider: "OTHER", consignmentId: "SFD-999" })]);
   });
 
+  it("does not normalize provider or consignment identifiers during matching", () => {
+    const result = matchPayoutRows(
+      [payoutRow({ provider: "steadfast", consignmentId: " SFD-123 " })],
+      [consignment()],
+    );
+    expect(result.matched).toEqual([]);
+    expect(result.unmatched).toHaveLength(1);
+  });
+
   it("rejects duplicate local identifiers before matching", () => {
     expect(() =>
       matchPayoutRows([payoutRow()], [consignment(), consignment({ orderId: "order-2" })]),

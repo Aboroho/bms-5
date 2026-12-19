@@ -7,6 +7,7 @@ import type { RequestActor } from "@/modules/identity-access/infrastructure/requ
 import { calculateOrderPricing } from "@/modules/orders/domain/policies/order-pricing.policy";
 import { deriveOrderStatus } from "@/modules/orders/domain/policies/order-status-derivation.policy";
 import { balanceKey } from "@/modules/inventory/domain/policies/inventory-movement.policy";
+import { canReserveWholeOrder } from "@/modules/inventory/domain/policies/inventory-availability.policy";
 import {
   postInventoryMovementsInTransaction,
   type InventoryLedgerEntry,
@@ -289,8 +290,11 @@ export async function createOrderCommand(actor: RequestActor, rawInput: unknown)
       const availableByStockItemId = new Map(
         availableRows.map((row) => [row.stockItemId, row.quantity]),
       );
-      const allLinesAvailable = input.lines.every(
-        (line) => (availableByStockItemId.get(line.stockItemId) ?? 0) >= line.quantity,
+      const allLinesAvailable = canReserveWholeOrder(
+        input.lines.map((line) => ({
+          requested: line.quantity,
+          available: availableByStockItemId.get(line.stockItemId) ?? 0,
+        })),
       );
       if (isCounterSale && !allLinesAvailable) {
         const shortLine = input.lines.find(

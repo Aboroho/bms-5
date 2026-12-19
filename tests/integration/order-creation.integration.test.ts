@@ -9,6 +9,8 @@ import {
   createOrderCommand,
   type CreateOrderInput,
 } from "@/modules/orders/application/create-order";
+import { importCourierPaymentCommand } from "@/modules/courier-payments/application/import-courier-payment";
+import { verifyCourierPaymentCommand } from "@/modules/courier-payments/application/verify-courier-payment";
 import type { RequestActor } from "@/modules/identity-access/infrastructure/request-actor";
 import { closeDatabaseConnections, getPrisma } from "@/shared/infrastructure/database";
 
@@ -151,7 +153,7 @@ describe("PostgreSQL migration and order creation", () => {
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'OrderPaymentAssociation_active_%'",
     );
     const discountColumns = await database!.query<{ column_name: string }>(
-      "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'OrderLine' AND column_name IN ('lineDiscountKind', 'lineDiscountInput') ORDER BY column_name",
+      "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'OrderLine' AND column_name IN ('lineDiscountKind', 'lineDiscountInput')) OR (table_name = 'Order' AND column_name = 'courierOtherDeductions')) ORDER BY table_name, column_name",
     );
     const constraintNames = new Set(checkRows.rows.map((row) => row.conname));
 
@@ -165,6 +167,7 @@ describe("PostgreSQL migration and order creation", () => {
       "OrderPaymentAssociation_active_order_key",
     ]);
     expect(discountColumns.rows.map((row) => row.column_name)).toEqual([
+      "courierOtherDeductions",
       "lineDiscountInput",
       "lineDiscountKind",
     ]);
@@ -337,6 +340,215 @@ describe("PostgreSQL migration and order creation", () => {
     expect(await prisma.order.count({ where: { storeId } })).toBe(1);
   });
 
+  it("imports payout rows by exact consignment key and blocks active double settlement", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(4);
+    const order = await createOrderCommand(
+      actor,
+      deliveryOrder(storeId, stockItemId, "payout-workflow-order-001"),
+    );
+    const account = await prisma.courierAccount.create({
+      data: {
+        name: "Payout Workflow Courier",
+        provider: "STEADFAST",
+        active: true,
+        capabilities: {},
+      },
+    });
+    await prisma.courierConsignment.create({
+      data: {
+        orderId: order.id,
+        courierAccountId: account.id,
+        providerConsignmentId: "SFD-WORKFLOW-001",
+        stableReference: "payout-workflow-consignment-001",
+        status: "DELIVERED",
+      },
+    });
+    const input = {
+      courierAccountId: account.id,
+      providerPaymentId: "payout-workflow-001",
+      paymentDate: "2026-12-19T12:00:00.000Z",
+      providerStatus: "paid",
+      rows: [
+        {
+          consignmentId: "SFD-WORKFLOW-001",
+          collectedAmount: "900.00",
+          codCharge: "10.00",
+          deliveryCharge: "50.00",
+          otherDeductions: "5.00",
+        },
+        {
+          consignmentId: "SFD-UNKNOWN-001",
+          collectedAmount: "100.00",
+          codCharge: "0.00",
+          deliveryCharge: "0.00",
+          otherDeductions: "0.00",
+        },
+      ],
+    };
+
+    const imported = await importCourierPaymentCommand(actor, input);
+    const replay = await importCourierPaymentCommand(actor, input);
+    const persistedOrder = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+
+    expect(replay).toEqual(imported);
+    expect(imported).toMatchObject({
+      provider: "STEADFAST",
+      batchCollectedAmount: "1000.00",
+      batchCharges: "65.00",
+      reportedPayoutAmount: "935.00",
+      matchedCount: 1,
+      unmatchedCount: 1,
+    });
+    expect(imported.associations[0]).toMatchObject({
+      orderId: order.id,
+      collectedAmount: "900.00",
+      receivedAmount: "835.00",
+    });
+    expect(persistedOrder).toMatchObject({
+      settlementStatus: "IN_PAYMENT",
+      courierFinancialComplete: true,
+    });
+    expect(persistedOrder.courierCollected?.toFixed(2)).toBe("900.00");
+    expect(persistedOrder.codCharge?.toFixed(2)).toBe("10.00");
+    expect(persistedOrder.courierDeliveryCharge?.toFixed(2)).toBe("50.00");
+    expect(persistedOrder.courierOtherDeductions?.toFixed(2)).toBe("5.00");
+
+    await expect(
+      verifyCourierPaymentCommand(actor, imported.id, { receivedAmount: "930.00" }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR", status: 400 });
+    const verified = await verifyCourierPaymentCommand(actor, imported.id, {
+      receivedAmount: "930.00",
+      correctionReason: "A documented bank adjustment changed the payout.",
+    });
+    expect(verified).toMatchObject({
+      verified: true,
+      reportedPayoutAmount: "935.00",
+      correctedReceivedAmount: "930.00",
+    });
+    await expect(
+      verifyCourierPaymentCommand(actor, imported.id, { receivedAmount: "930.00" }),
+    ).resolves.toMatchObject({ verified: true, correctedReceivedAmount: "930.00" });
+    expect(
+      await prisma.order.findUniqueOrThrow({
+        where: { id: order.id },
+        select: { settlementStatus: true },
+      }),
+    ).toEqual({ settlementStatus: "SETTLED" });
+    expect(await prisma.activityLog.count({ where: { entityId: imported.id } })).toBe(2);
+    await expect(
+      verifyCourierPaymentCommand(actor, imported.id, { receivedAmount: "935.00" }),
+    ).rejects.toMatchObject({ code: "CONFLICT", status: 409 });
+
+    await expect(
+      importCourierPaymentCommand(actor, {
+        ...input,
+        providerPaymentId: "payout-workflow-duplicate-001",
+        rows: [input.rows[0]],
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT", status: 409 });
+  });
+
+  it("enforces store scope before recording a matching payout", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(4);
+    const order = await createOrderCommand(
+      actor,
+      deliveryOrder(storeId, stockItemId, "payout-scope-order-001"),
+    );
+    const account = await prisma.courierAccount.create({
+      data: {
+        name: "Scoped Payout Courier",
+        provider: "STEADFAST",
+        active: true,
+        capabilities: {},
+      },
+    });
+    await prisma.courierConsignment.create({
+      data: {
+        orderId: order.id,
+        courierAccountId: account.id,
+        providerConsignmentId: "SFD-SCOPE-001",
+        stableReference: "payout-scope-consignment-001",
+      },
+    });
+    const restrictedActor = {
+      ...actor,
+      isAdministrator: false,
+      permissions: new Set(["payments.sync", "payments.match"] as const),
+      accessibleStoreIds: new Set<string>(),
+    };
+
+    await expect(
+      importCourierPaymentCommand(restrictedActor, {
+        courierAccountId: account.id,
+        providerPaymentId: "payout-scope-001",
+        rows: [
+          {
+            consignmentId: "SFD-SCOPE-001",
+            collectedAmount: "250.00",
+            codCharge: "0.00",
+            deliveryCharge: "0.00",
+            otherDeductions: "0.00",
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", status: 403 });
+    expect(await prisma.courierPayment.count({ where: { courierAccountId: account.id } })).toBe(0);
+  });
+
+  it("serializes concurrent payout imports for one active consignment", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(4);
+    const order = await createOrderCommand(
+      actor,
+      deliveryOrder(storeId, stockItemId, "payout-concurrency-order-001"),
+    );
+    const account = await prisma.courierAccount.create({
+      data: {
+        name: "Concurrent Payout Courier",
+        provider: "STEADFAST",
+        active: true,
+        capabilities: {},
+      },
+    });
+    await prisma.courierConsignment.create({
+      data: {
+        orderId: order.id,
+        courierAccountId: account.id,
+        providerConsignmentId: "SFD-CONCURRENT-001",
+        stableReference: "payout-concurrency-consignment-001",
+      },
+    });
+    const makeInput = (providerPaymentId: string) => ({
+      courierAccountId: account.id,
+      providerPaymentId,
+      rows: [
+        {
+          consignmentId: "SFD-CONCURRENT-001",
+          collectedAmount: "250.00",
+          codCharge: "0.00",
+          deliveryCharge: "0.00",
+          otherDeductions: "0.00",
+        },
+      ],
+    });
+    const results = await Promise.allSettled([
+      importCourierPaymentCommand(actor, makeInput("concurrent-payout-001")),
+      importCourierPaymentCommand(actor, makeInput("concurrent-payout-002")),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected).toBeDefined();
+    if (rejected?.status === "rejected") {
+      expect(rejected.reason).toMatchObject({ code: "CONFLICT", status: 409 });
+    }
+    expect(
+      await prisma.orderPaymentAssociation.count({
+        where: { orderId: order.id, active: true },
+      }),
+    ).toBe(1);
+    expect(await prisma.courierPayment.count({ where: { courierAccountId: account.id } })).toBe(1);
+  });
+
   it("prevents active consignment and order settlements from being duplicated", async () => {
     const { actor, storeId, stockItemId } = await seedStoreAndStock(4);
     const order = await createOrderCommand(
@@ -387,23 +599,17 @@ describe("PostgreSQL migration and order creation", () => {
     });
     expect(activeAssociation.active).toBe(true);
     await expect(
-      prisma.orderPaymentAssociation.create({
-        data: {
-          paymentId: secondPayment.id,
-          consignmentId: firstConsignment.id,
-          orderId: order.id,
-        },
-      }),
-    ).rejects.toMatchObject({ code: "P2002" });
+      database!.query(
+        'INSERT INTO "OrderPaymentAssociation" ("id", "paymentId", "consignmentId", "orderId") VALUES ($1, $2, $3, $4)',
+        ["duplicate-active-consignment", secondPayment.id, firstConsignment.id, order.id],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
     await expect(
-      prisma.orderPaymentAssociation.create({
-        data: {
-          paymentId: secondPayment.id,
-          consignmentId: secondConsignment.id,
-          orderId: order.id,
-        },
-      }),
-    ).rejects.toMatchObject({ code: "P2002" });
+      database!.query(
+        'INSERT INTO "OrderPaymentAssociation" ("id", "paymentId", "consignmentId", "orderId") VALUES ($1, $2, $3, $4)',
+        ["duplicate-active-order", secondPayment.id, secondConsignment.id, order.id],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
 
     await prisma.orderPaymentAssociation.update({
       where: { id: activeAssociation.id },

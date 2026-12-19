@@ -851,6 +851,7 @@ model Order {
   courierCollected Decimal?      @db.Decimal(14, 2)
   codCharge        Decimal?      @db.Decimal(14, 2)
   courierDeliveryCharge Decimal?  @db.Decimal(14, 2)
+  courierOtherDeductions Decimal? @db.Decimal(14, 2)
   courierFinancialComplete Boolean @default(false)
   siteId           String?
   exchangeOfOrderId String?

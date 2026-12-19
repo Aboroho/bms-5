@@ -2,7 +2,10 @@ import { ApplicationError, toApiErrorResponse } from "@/shared/application/appli
 import { getPrisma } from "@/shared/infrastructure/database";
 import { assertAuthorized } from "@/modules/identity-access/domain/policies/authorization.policy";
 import { createOrderCommand } from "@/modules/orders/application/create-order";
-import { getActorStoreScope, getRequestActor } from "@/modules/identity-access/infrastructure/request-actor";
+import {
+  getActorStoreScope,
+  getRequestActor,
+} from "@/modules/identity-access/infrastructure/request-actor";
 
 export const runtime = "nodejs";
 
@@ -23,7 +26,10 @@ export async function GET(request: Request) {
     const limitParam = url.searchParams.get("limit");
     const limit = limitParam ? Number(limitParam) : 50;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-      throw new ApplicationError("VALIDATION_ERROR", "Page size must be an integer between 1 and 100.");
+      throw new ApplicationError(
+        "VALIDATION_ERROR",
+        "Page size must be an integer between 1 and 100.",
+      );
     }
     const cursor = url.searchParams.get("cursor");
     const canViewPayments = actor.isAdministrator || actor.permissions.has("payments.view");
@@ -40,6 +46,11 @@ export async function GET(request: Request) {
         status: true,
         courierStatus: true,
         settlementStatus: canViewPayments,
+        courierCollected: canViewPayments,
+        codCharge: canViewPayments,
+        courierDeliveryCharge: canViewPayments,
+        courierOtherDeductions: canViewPayments,
+        courierFinancialComplete: canViewPayments,
         customerName: true,
         customerPhone: true,
         deliveryAddress: true,
@@ -62,6 +73,8 @@ export async function GET(request: Request) {
             status: true,
             unitPrice: true,
             lineDiscount: true,
+            lineDiscountKind: true,
+            lineDiscountInput: true,
             lineTotal: true,
           },
         },
@@ -79,6 +92,10 @@ export async function GET(request: Request) {
         ? {
             advanceAmount: order.advanceAmount.toFixed(2),
             inStoreCollected: order.inStoreCollected.toFixed(2),
+            courierCollected: order.courierCollected?.toFixed(2) ?? null,
+            codCharge: order.codCharge?.toFixed(2) ?? null,
+            courierDeliveryCharge: order.courierDeliveryCharge?.toFixed(2) ?? null,
+            courierOtherDeductions: order.courierOtherDeductions?.toFixed(2) ?? null,
           }
         : {}),
       createdAt: order.createdAt.toISOString(),
@@ -89,7 +106,7 @@ export async function GET(request: Request) {
         lineTotal: line.lineTotal.toFixed(2),
       })),
     }));
-    const nextCursor = orders.length === limit ? orders.at(-1)?.id ?? null : null;
+    const nextCursor = orders.length === limit ? (orders.at(-1)?.id ?? null) : null;
     return Response.json({ data, nextCursor });
   } catch (error) {
     return toApiErrorResponse(error);
