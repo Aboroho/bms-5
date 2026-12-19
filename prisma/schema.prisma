@@ -889,9 +889,11 @@ model OrderLine {
   variantSnapshot  String?
   quantity         Int
   status           OrderLineStatus
-  unitPrice        Decimal         @db.Decimal(14, 2)
-  lineDiscount     Decimal         @default(0) @db.Decimal(14, 2)
-  lineTotal        Decimal         @db.Decimal(14, 2)
+  unitPrice          Decimal         @db.Decimal(14, 2)
+  lineDiscount       Decimal         @default(0) @db.Decimal(14, 2)
+  lineDiscountKind   DiscountKind    @default(FIXED)
+  lineDiscountInput  Decimal         @default(0) @db.Decimal(14, 2)
+  lineTotal           Decimal         @db.Decimal(14, 2)
   historicalUnitCost Decimal?      @db.Decimal(14, 2)
   version          Int             @default(0)
   order            Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)

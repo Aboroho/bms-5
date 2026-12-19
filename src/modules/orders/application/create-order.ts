@@ -39,7 +39,12 @@ export const createOrderInputSchema = z
           .object({
             stockItemId: z.string().min(1).max(128),
             quantity: z.number().int().positive().max(100_000),
-            lineDiscount: moneyText.default("0"),
+            lineDiscount: z
+              .union([
+                moneyText,
+                z.object({ kind: z.enum(["FIXED", "PERCENT"]), amount: moneyText }).strict(),
+              ])
+              .default("0"),
           })
           .strict(),
       )
@@ -103,6 +108,8 @@ function serializeCreatedOrder(order: {
     status: OrderLineStatus;
     unitPrice: Prisma.Decimal;
     lineDiscount: Prisma.Decimal;
+    lineDiscountKind: "FIXED" | "PERCENT";
+    lineDiscountInput: Prisma.Decimal;
     lineTotal: Prisma.Decimal;
   }[];
 }) {
@@ -131,6 +138,8 @@ function serializeCreatedOrder(order: {
       status: line.status,
       unitPrice: line.unitPrice.toFixed(2),
       lineDiscount: line.lineDiscount.toFixed(2),
+      lineDiscountKind: line.lineDiscountKind,
+      lineDiscountInput: line.lineDiscountInput.toFixed(2),
       lineTotal: line.lineTotal.toFixed(2),
     })),
   };
@@ -373,6 +382,8 @@ export async function createOrderCommand(actor: RequestActor, rawInput: unknown)
             status: plan.status,
             unitPrice: plan.pricedLine.unitPrice,
             lineDiscount: plan.pricedLine.lineDiscount,
+            lineDiscountKind: plan.pricedLine.lineDiscountKind,
+            lineDiscountInput: plan.pricedLine.lineDiscountInput,
             lineTotal: plan.pricedLine.lineTotal,
             historicalUnitCost: plan.item.currentCost,
           },

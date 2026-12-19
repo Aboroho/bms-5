@@ -150,6 +150,9 @@ describe("PostgreSQL migration and order creation", () => {
     const associationIndexes = await database!.query<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'OrderPaymentAssociation_active_%'",
     );
+    const discountColumns = await database!.query<{ column_name: string }>(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'OrderLine' AND column_name IN ('lineDiscountKind', 'lineDiscountInput') ORDER BY column_name",
+    );
     const constraintNames = new Set(checkRows.rows.map((row) => row.conname));
 
     expect(tableRows.rows).toHaveLength(86);
@@ -160,6 +163,10 @@ describe("PostgreSQL migration and order creation", () => {
     expect(associationIndexes.rows.map((row) => row.indexname).sort()).toEqual([
       "OrderPaymentAssociation_active_consignment_key",
       "OrderPaymentAssociation_active_order_key",
+    ]);
+    expect(discountColumns.rows.map((row) => row.column_name)).toEqual([
+      "lineDiscountInput",
+      "lineDiscountKind",
     ]);
   });
 
@@ -211,6 +218,34 @@ describe("PostgreSQL migration and order creation", () => {
       idempotencyKey: `order-line:${created.lines[0]!.id}:create`,
     });
     expect(payment.amount.toFixed(2)).toBe("25.00");
+  });
+
+  it("persists percentage line discounts separately from order discounts", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(8);
+    const input = deliveryOrder(storeId, stockItemId, "percent-discount-001");
+    input.lines[0] = {
+      ...input.lines[0]!,
+      lineDiscount: { kind: "PERCENT", amount: "10.00" },
+    };
+    input.orderDiscount = { kind: "PERCENT", amount: "10.00" };
+
+    const created = await createOrderCommand(actor, input);
+    const persisted = await prisma.orderLine.findUniqueOrThrow({
+      where: { id: created.lines[0]!.id },
+    });
+
+    expect(created.lineDiscountTotal).toBe("25.00");
+    expect(created.orderDiscount).toBe("22.50");
+    expect(created.customerCollectable).toBe("262.50");
+    expect(created.lines[0]).toMatchObject({
+      lineDiscountKind: "PERCENT",
+      lineDiscountInput: "10.00",
+      lineDiscount: "25.00",
+      lineTotal: "225.00",
+    });
+    expect(persisted.lineDiscountKind).toBe("PERCENT");
+    expect(persisted.lineDiscountInput.toFixed(2)).toBe("10.00");
+    expect(persisted.lineDiscount.toFixed(2)).toBe("25.00");
   });
 
   it("makes every online line Pre-order and reserves nothing when any SKU is short", async () => {
