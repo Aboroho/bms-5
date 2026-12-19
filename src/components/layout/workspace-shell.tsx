@@ -5,7 +5,7 @@ import { ArrowRight, Bell, Boxes, ChartNoAxesCombined, Check, ChevronDown, Circl
 import type { LucideIcon } from "lucide-react";
 import { useWorkspaceData } from "@/components/hooks/use-workspace-data";
 import { demoRackStock } from "@/shared/data/demo-data";
-import { pickFromRacks, validateFrozenAllocation } from "@/modules/inventory/domain/policies/rack-picking.policy";
+import { pickFromRacks, rackStockKey, validateFrozenAllocation } from "@/modules/inventory/domain/policies/rack-picking.policy";
 import { OrderFormDialog, type NewOrderInput } from "@/modules/orders/presentation/forms/order-form";
 import { DashboardOverview } from "@/modules/reports/presentation/components/dashboard-overview";
 import { OrdersScreen } from "@/modules/orders/presentation/components/order-list";
@@ -335,14 +335,17 @@ export function WorkspaceShell() {
     try {
       validateReadyParcelConfirmation(data.readyParcel.orders.map((entry) => ({ internalStatus: data.orders.find((order) => order.id === entry.orderId)?.status ?? "UNKNOWN", courierBooked: data.orders.find((order) => order.id === entry.orderId)?.courierBooked ?? false, decision: entry.decision.toUpperCase() as "UNPROCESSED" | "PACKAGED" | "SKIPPED", frozenAllocationCount: entry.frozen && entry.racks.length ? 1 : 0 })));
       const packaged = data.readyParcel.orders.filter((entry) => entry.decision === "Packaged");
-      const rackVersions = new Map(demoRackStock.map((rack) => [rack.rackId, rack.version]));
-      const rackQuantities = new Map(demoRackStock.map((rack) => [rack.rackId, rack.quantity]));
-      const allocationsByRack = new Map<string, number>();
+      const rackVersions = new Map(demoRackStock.map((rack) => [rackStockKey(rack.rackId, rack.stockItemId), rack.version]));
+      const rackQuantities = new Map(demoRackStock.map((rack) => [rackStockKey(rack.rackId, rack.stockItemId), rack.quantity]));
+      const allocationsByRackStock = new Map<string, number>();
       for (const entry of packaged) {
         validateFrozenAllocation(entry.racks, rackVersions, rackQuantities);
-        for (const allocation of entry.racks) allocationsByRack.set(allocation.rackId, (allocationsByRack.get(allocation.rackId) ?? 0) + allocation.quantity);
+        for (const allocation of entry.racks) {
+          const key = rackStockKey(allocation.rackId, allocation.stockItemId);
+          allocationsByRackStock.set(key, (allocationsByRackStock.get(key) ?? 0) + allocation.quantity);
+        }
       }
-      for (const [rackId, quantity] of allocationsByRack) if (quantity > (rackQuantities.get(rackId) ?? 0)) throw new Error("Rack allocation conflict. Review the batch before confirming.");
+      for (const [key, quantity] of allocationsByRackStock) if (quantity > (rackQuantities.get(key) ?? 0)) throw new Error("Rack allocation conflict. Review the batch before confirming.");
       for (const entry of packaged) {
         const order = data.orders.find((item) => item.id === entry.orderId);
         const product = order && data.products.find((item) => item.sku === order.sku);
