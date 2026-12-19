@@ -1102,6 +1102,8 @@ model OrderPaymentAssociation {
   otherDeductions Decimal? @db.Decimal(14, 2)
   receivedAmount  Decimal? @db.Decimal(14, 2)
   matchedAt       DateTime @default(now()) @db.Timestamptz(3)
+  // Migrations enforce at most one active settlement per consignment and order.
+  active          Boolean  @default(true)
   payment         CourierPayment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
   consignment     CourierConsignment @relation(fields: [consignmentId], references: [id], onDelete: Restrict)
   order           Order @relation(fields: [orderId], references: [id], onDelete: Restrict)

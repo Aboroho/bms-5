@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
@@ -12,10 +12,7 @@ import {
 import type { RequestActor } from "@/modules/identity-access/infrastructure/request-actor";
 import { closeDatabaseConnections, getPrisma } from "@/shared/infrastructure/database";
 
-const migrationPath = resolve(
-  process.cwd(),
-  "prisma/migrations/20261219195000_initial_schema/migration.sql",
-);
+const migrationsPath = resolve(process.cwd(), "prisma/migrations");
 let database: PGlite | undefined;
 let socketServer: PGLiteSocketServer | undefined;
 let prisma: PrismaClient;
@@ -113,8 +110,14 @@ function deliveryOrder(
 
 beforeAll(async () => {
   database = new PGlite();
-  const migration = await readFile(migrationPath, "utf8");
-  await database.exec(migration);
+  const migrationDirectories = (await readdir(migrationsPath, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const directory of migrationDirectories) {
+    const migration = await readFile(resolve(migrationsPath, directory, "migration.sql"), "utf8");
+    await database.exec(migration);
+  }
 
   socketServer = new PGLiteSocketServer({
     db: database,
@@ -144,6 +147,9 @@ describe("PostgreSQL migration and order creation", () => {
     const checkRows = await database!.query<{ conname: string }>(
       "SELECT conname FROM pg_constraint WHERE contype = 'c'",
     );
+    const associationIndexes = await database!.query<{ indexname: string }>(
+      "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'OrderPaymentAssociation_active_%'",
+    );
     const constraintNames = new Set(checkRows.rows.map((row) => row.conname));
 
     expect(tableRows.rows).toHaveLength(86);
@@ -151,6 +157,10 @@ describe("PostgreSQL migration and order creation", () => {
     expect(constraintNames).toContain("InventoryBalance_quantity_nonnegative_check");
     expect(constraintNames).toContain("InventoryMovement_bucket_pair_check");
     expect(constraintNames).toContain("Order_total_consistency_check");
+    expect(associationIndexes.rows.map((row) => row.indexname).sort()).toEqual([
+      "OrderPaymentAssociation_active_consignment_key",
+      "OrderPaymentAssociation_active_order_key",
+    ]);
   });
 
   it("creates an order transactionally and replays an identical idempotent request", async () => {
@@ -290,6 +300,89 @@ describe("PostgreSQL migration and order creation", () => {
       createOrderCommand(actor, { ...input, customerName: "Different Customer" }),
     ).rejects.toMatchObject({ code: "CONFLICT", status: 409 });
     expect(await prisma.order.count({ where: { storeId } })).toBe(1);
+  });
+
+  it("prevents active consignment and order settlements from being duplicated", async () => {
+    const { actor, storeId, stockItemId } = await seedStoreAndStock(4);
+    const order = await createOrderCommand(
+      actor,
+      deliveryOrder(storeId, stockItemId, "payout-order-001"),
+    );
+    const account = await prisma.courierAccount.create({
+      data: {
+        name: "Integration Courier",
+        provider: "STEADFAST",
+        active: true,
+        capabilities: {},
+      },
+    });
+    const [firstPayment, secondPayment] = await Promise.all([
+      prisma.courierPayment.create({
+        data: { courierAccountId: account.id, providerPaymentId: "payout-one" },
+      }),
+      prisma.courierPayment.create({
+        data: { courierAccountId: account.id, providerPaymentId: "payout-two" },
+      }),
+    ]);
+    const [firstConsignment, secondConsignment] = await Promise.all([
+      prisma.courierConsignment.create({
+        data: {
+          orderId: order.id,
+          courierAccountId: account.id,
+          providerConsignmentId: "SFD-SETTLEMENT-1",
+          stableReference: "integration-settlement-1",
+        },
+      }),
+      prisma.courierConsignment.create({
+        data: {
+          orderId: order.id,
+          courierAccountId: account.id,
+          providerConsignmentId: "SFD-SETTLEMENT-2",
+          stableReference: "integration-settlement-2",
+        },
+      }),
+    ]);
+
+    const activeAssociation = await prisma.orderPaymentAssociation.create({
+      data: {
+        paymentId: firstPayment.id,
+        consignmentId: firstConsignment.id,
+        orderId: order.id,
+      },
+    });
+    expect(activeAssociation.active).toBe(true);
+    await expect(
+      prisma.orderPaymentAssociation.create({
+        data: {
+          paymentId: secondPayment.id,
+          consignmentId: firstConsignment.id,
+          orderId: order.id,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "P2002" });
+    await expect(
+      prisma.orderPaymentAssociation.create({
+        data: {
+          paymentId: secondPayment.id,
+          consignmentId: secondConsignment.id,
+          orderId: order.id,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "P2002" });
+
+    await prisma.orderPaymentAssociation.update({
+      where: { id: activeAssociation.id },
+      data: { active: false },
+    });
+    await expect(
+      prisma.orderPaymentAssociation.create({
+        data: {
+          paymentId: secondPayment.id,
+          consignmentId: firstConsignment.id,
+          orderId: order.id,
+        },
+      }),
+    ).resolves.toMatchObject({ active: true });
   });
 
   it("records a counter sale as collected and refuses stock oversell", async () => {
